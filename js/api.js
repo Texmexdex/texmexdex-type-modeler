@@ -336,6 +336,8 @@ class API {
         const reader = resultResponse.body.getReader();
         const decoder = new TextDecoder();
         let result = null;
+        let parseFailures = 0;
+        let lastParseError = null;
 
         while (true) {
             const { done, value } = await reader.read();
@@ -346,15 +348,24 @@ class API {
 
             for (const line of lines) {
                 if (line.startsWith('data: ')) {
+                    let data;
                     try {
-                        const data = JSON.parse(line.slice(6));
-                        if (data.msg === 'process_completed' && data.output) {
-                            result = data.output.data;
-                            reader.cancel();
-                            break;
-                        }
+                        data = JSON.parse(line.slice(6));
                     } catch (e) {
-                        // Continue parsing
+                        // Keep reading, but never hide it: count it and report it below.
+                        parseFailures++;
+                        lastParseError = e;
+                        console.warn('Could not parse queue event line:', line.slice(0, 200), e);
+                        continue;
+                    }
+                    if (data.msg === 'process_completed' && data.success === false) {
+                        reader.cancel();
+                        throw new Error(`Server reported an error for ${fnName}: ${(data.output && data.output.error) || JSON.stringify(data.output)}`);
+                    }
+                    if (data.msg === 'process_completed' && data.output) {
+                        result = data.output.data;
+                        reader.cancel();
+                        break;
                     }
                 }
             }
@@ -363,7 +374,10 @@ class API {
         }
 
         if (!result) {
-            throw new Error('No result received from queue');
+            const parseNote = parseFailures
+                ? ` (${parseFailures} queue event line(s) could not be parsed; last error: ${lastParseError.message})`
+                : '';
+            throw new Error('No result received from queue' + parseNote);
         }
 
         this.isConnected = true;
